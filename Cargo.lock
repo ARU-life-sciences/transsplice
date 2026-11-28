@@ -155,9 +155,9 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "orfedit"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89f78a63de78b9784599748eb5de5f8f7b6c37fab02c14bc71bd60ef2796699e"
+checksum = "930640f63000b3cddc19fa81b165d68d92d2b2df9a7ec6ffb17136f457500066"
 dependencies = [
  "anyhow",
  "clap",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "transsplice"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "clap",
