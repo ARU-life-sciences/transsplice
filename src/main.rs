@@ -59,6 +59,12 @@ enum Command {
         /// U-to-C edit; "inf", the default, for none (see orfedit)
         #[arg(long, default_value_t = f64::INFINITY)]
         stop_edit_penalty: f64,
+        /// No stop is read through (--stop-edit-penalty) in a gene's last
+        /// this many profile columns - its last exon's, and the whole
+        /// gene's - where it cannot be told from the gene's own stop (see
+        /// orfedit). 0, the default: anywhere
+        #[arg(long, default_value_t = 0)]
+        stop_edit_end_margin: usize,
         /// For profiles that say where their reference proteins are edited
         /// (see orfedit): the cost of a C-to-U edit at a column edited in
         /// them. Default: --edit-penalty
@@ -226,6 +232,7 @@ fn main() -> Result<()> {
             edit_penalty,
             reverse_edit_penalty,
             stop_edit_penalty,
+            stop_edit_end_margin,
             known_edit_penalty,
             novel_edit_penalty,
             internal_stop_penalty,
@@ -294,7 +301,7 @@ fn main() -> Result<()> {
                 }
             }
 
-            let params = ScanParams { gap_open, gap_extend, edit_penalty, reverse_edit_penalty, stop_edit_penalty, known_edit_penalty, novel_edit_penalty, internal_stop_penalty, end_margin, flank: 0, frameshift_penalty, ..ScanParams::default() };
+            let params = ScanParams { gap_open, gap_extend, edit_penalty, reverse_edit_penalty, stop_edit_penalty, stop_edit_end_margin, known_edit_penalty, novel_edit_penalty, internal_stop_penalty, end_margin, flank: 0, frameshift_penalty, ..ScanParams::default() };
             let mut group_vec: Vec<(&GroupKey, &Vec<&ManifestRow>)> = groups.iter().collect();
             group_vec.sort_by(|a, b| a.0.cmp(b.0)); // stable output row order
 

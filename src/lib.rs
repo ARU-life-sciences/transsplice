@@ -405,6 +405,14 @@ pub struct Prepared {
 /// strand order). The three stages are separate so a batch can run every
 /// gene's de novo scans - nearly all of the run time, and very uneven
 /// between genes - as one flat pool of parallel tasks.
+/// `params` for scanning exon slot `si` of `k`: the stop-edit end margin
+/// (orfedit's) is the gene's, so only the last slot - whose profile ends
+/// where the gene does - keeps it; a stop near the end of any other exon
+/// may still be read through.
+fn slot_params(params: &ScanParams, si: usize, k: usize) -> ScanParams {
+    if si + 1 == k { ScanParams { ..*params } } else { ScanParams { stop_edit_end_margin: 0, ..*params } }
+}
+
 pub fn prepare_gene(
     fasta_idx: &FastaIndex,
     fragments: &[RawFragment],
@@ -429,7 +437,7 @@ pub fn prepare_gene(
                 .enumerate()
                 .map(|(si, slot)| {
                     let summary =
-                        scan_gene(fasta_idx, &cand.contig, cand.start, cand.end, cand.strand, &slot.profile, &exon_params)
+                        scan_gene(fasta_idx, &cand.contig, cand.start, cand.end, cand.strand, &slot.profile, &slot_params(&exon_params, si, k))
                             .ok()
                             .map(ScanSummary::from_outcome);
                     let score = summary.as_ref().map_or(f64::NEG_INFINITY, |o| o.score);
@@ -471,7 +479,7 @@ fn is_short(slot: &template::SlotTemplate) -> bool {
 /// Stage 2: one de novo scan.
 pub fn denovo_scan(fasta_idx: &FastaIndex, template: &GeneTemplate, params: &ScanParams, task: &DenovoTask) -> DenovoScan {
     let denovo_params = ScanParams { flank: 0, end_margin: 0, ..*params };
-    scan_gene(fasta_idx, &task.contig, 0, task.len, task.strand, &template.slots[task.slot].profile, &denovo_params)
+    scan_gene(fasta_idx, &task.contig, 0, task.len, task.strand, &template.slots[task.slot].profile, &slot_params(&denovo_params, task.slot, template.slots.len()))
         .ok()
         .map(|o| (o.score, o.corrected_start as i64, o.corrected_end as i64))
 }
@@ -612,7 +620,7 @@ pub fn finish_gene(
             let mut places: Vec<Option<(&str, char, usize, usize)>> = Vec::new();
             ranked.retain(|&(ci, _)| {
                 let c = &candidates[ci];
-                let place = cached_scan(fasta_idx, &cache, c, ci, si, &template.slots[si].profile, &exon_params)
+                let place = cached_scan(fasta_idx, &cache, c, ci, si, &template.slots[si].profile, &slot_params(&exon_params, si, k))
                     .map(|o| (c.contig.as_str(), c.strand, o.corrected_start, o.corrected_end));
                 if places.contains(&place) {
                     return true;
@@ -674,7 +682,7 @@ pub fn finish_gene(
         }
         if let Some(current) = &refined {
             for (contig, strand, start, end) in nearby_windows(fasta_idx, circular, &current.exons, si + 1, 3 * template.slots[si].profile.len() as i64) {
-                let Ok(o) = scan_gene(fasta_idx, &contig, start, end, strand, &template.slots[si].profile, &denovo_params) else {
+                let Ok(o) = scan_gene(fasta_idx, &contig, start, end, strand, &template.slots[si].profile, &slot_params(&denovo_params, si, k)) else {
                     continue;
                 };
                 if o.score >= floors[si] {
@@ -689,7 +697,7 @@ pub fn finish_gene(
         let mut tried: Vec<(String, char, usize, usize)> = Vec::new();
         let locus = |ci: usize| -> Option<(String, char, usize, usize)> {
             let c = &candidates[ci];
-            cached_scan(fasta_idx, &cache, c, ci, si, &template.slots[si].profile, &exon_params)
+            cached_scan(fasta_idx, &cache, c, ci, si, &template.slots[si].profile, &slot_params(&exon_params, si, k))
                 .map(|o| (c.contig.clone(), c.strand, o.corrected_start, o.corrected_end))
         };
         if let Some(l) = chosen.slot_to_candidate[si].and_then(&locus) {
@@ -777,7 +785,7 @@ pub fn finish_gene(
                 let slot = si + 1;
                 let profile = &template.slots[si].profile;
                 for (contig, strand, start, end) in nearby_windows(fasta_idx, circular, &current.exons, slot, 3 * profile.len() as i64) {
-                    let Ok(o) = scan_gene(fasta_idx, &contig, start, end, strand, profile, &denovo_params) else {
+                    let Ok(o) = scan_gene(fasta_idx, &contig, start, end, strand, profile, &slot_params(&denovo_params, si, k)) else {
                         continue;
                     };
                     if o.score < floors[si] {
@@ -860,7 +868,7 @@ pub fn finish_gene(
                             let profile = &template.slots[si].profile;
                             let mut found: Option<(f64, String, char, i64, i64)> = None;
                             for (contig, strand, start, end) in nearby_windows(fasta_idx, circular, &placed, slot, 3 * profile.len() as i64) {
-                                let Ok(o) = scan_gene(fasta_idx, &contig, start, end, strand, profile, &denovo_params) else {
+                                let Ok(o) = scan_gene(fasta_idx, &contig, start, end, strand, profile, &slot_params(&denovo_params, si, k)) else {
                                     continue;
                                 };
                                 if o.score < floors[si] || found.as_ref().is_some_and(|f| f.0 >= o.score) {
@@ -1092,7 +1100,7 @@ fn evaluate_assignment(
         let Some(ci) = assignment.slot_to_candidate[si] else { continue };
         let cand = &candidates[ci];
         let outcome =
-            cached_scan(fasta_idx, cache, cand, ci, si, &slot.profile, exon_params).context("exon scan failed")?;
+            cached_scan(fasta_idx, cache, cand, ci, si, &slot.profile, &slot_params(exon_params, si, template.slots.len())).context("exon scan failed")?;
         let (mut core_start, mut core_end) = (outcome.corrected_start as i64, outcome.corrected_end as i64);
         let mut edits: Vec<orfedit::EditCall> = outcome
             .edits
