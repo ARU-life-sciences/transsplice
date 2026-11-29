@@ -18,6 +18,17 @@
 //! the template's references it is cis and in how many trans. A junction
 //! that is cis in nearly all of them is unlikely to be trans in the genome
 //! at hand (see `set_trans_junction_penalty`). Absent => nothing known.
+//!
+//! `introns.tsv` (optional; `exon<TAB>min_bp<TAB>max_bp`, a header line
+//! allowed) bounds the intron from exon N to exon N+1, which is then cis:
+//! an assignment with the two apart or the intron outside it is not
+//! evaluated, and
+//! the search for an exon next to its neighbour reaches only `max_bp` (plus
+//! the exon) instead of `NEARBY_WINDOW`. poa writes it for plastid genes
+//! whose first exon is a few codons (petB, petD, rpl16): a 2-codon profile
+//! matches equally well at any ATG-plus-codon within the window, and with
+//! nothing to tell them apart the exon landed 1.4-4.8 kb from its partner
+//! where the intron is 0.5-1.2 kb. Absent => no bound.
 
 use anyhow::{Context, Result};
 use orfedit::profile::Profile;
@@ -38,6 +49,9 @@ pub struct GeneTemplate {
     /// `junction_cis[i]`: the share of the references in which the junction
     /// from slot i+1 to slot i+2 is cis, if `junctions.tsv` gives it.
     pub junction_cis: Vec<Option<f64>>,
+    /// `intron_range[i]`: the least and most bp of the intron from slot i+1
+    /// to slot i+2 where they are cis, if `introns.tsv` gives it.
+    pub intron_range: Vec<Option<(i64, i64)>>,
 }
 
 impl GeneTemplate {
@@ -97,7 +111,20 @@ impl GeneTemplate {
             vec![None; slot_indices.len().saturating_sub(1)]
         };
 
-        Ok(GeneTemplate { gene: gene.to_string(), slots, whole_gene_profile, junction_cis })
+        let introns_path = dir.join("introns.tsv");
+        let intron_range = if introns_path.exists() {
+            let text = fs::read_to_string(&introns_path).with_context(|| format!("reading {}", introns_path.display()))?;
+            intron_ranges(&text, &slot_indices).with_context(|| format!("in {}", introns_path.display()))?
+        } else {
+            vec![None; slot_indices.len().saturating_sub(1)]
+        };
+
+        Ok(GeneTemplate { gene: gene.to_string(), slots, whole_gene_profile, junction_cis, intron_range })
+    }
+
+    /// The intron bound between slots `from` and `from + 1` (1-indexed).
+    pub fn intron_bound(&self, from: usize) -> Option<(i64, i64)> {
+        from.checked_sub(1).and_then(|i| self.intron_range.get(i).copied().flatten())
     }
 
     /// The share of the references in which exons in slots `from` and `to`
@@ -137,6 +164,28 @@ pub fn junction_shares(text: &str, slot_indices: &[usize]) -> Result<Vec<Option<
         .collect())
 }
 
+/// `introns.tsv`'s text -> the bound of each intron between the slots
+/// (exon numbers `slot_indices`, sorted): entry i for slot i+1 to i+2, given
+/// only between consecutive exon numbers (over an exon missing from the
+/// template, two introns and an exon lie between).
+pub fn intron_ranges(text: &str, slot_indices: &[usize]) -> Result<Vec<Option<(i64, i64)>>> {
+    let mut by_exon: std::collections::HashMap<usize, (i64, i64)> = std::collections::HashMap::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let Ok(exon) = fields[0].parse::<usize>() else { continue }; // the header
+        let bounds: Vec<i64> =
+            fields[1..].iter().map(|x| x.parse()).collect::<Result<_, _>>().with_context(|| format!("bad bounds: {line}"))?;
+        let [lo, hi] = bounds[..] else {
+            anyhow::bail!("expected `exon<TAB>min_bp<TAB>max_bp`, got {line}");
+        };
+        if lo > hi {
+            anyhow::bail!("min_bp above max_bp: {line}");
+        }
+        by_exon.insert(exon, (lo, hi));
+    }
+    Ok(slot_indices.windows(2).map(|w| if w[1] == w[0] + 1 { by_exon.get(&w[0]).copied() } else { None }).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +205,17 @@ mod tests {
     }
 
     #[test]
+    fn intron_ranges_are_read_per_junction() {
+        let text = "exon\tmin_bp\tmax_bp\n1\t246\t1117\n";
+        assert_eq!(intron_ranges(text, &[1, 2]).unwrap(), vec![Some((246, 1117))]);
+        // none for a junction not given, nor over a slot missing from the template
+        assert_eq!(intron_ranges(text, &[1, 2, 3]).unwrap(), vec![Some((246, 1117)), None]);
+        assert_eq!(intron_ranges(text, &[1, 3]).unwrap(), vec![None]);
+        assert!(intron_ranges("1\t900\t100\n", &[1, 2]).is_err());
+        assert!(intron_ranges("1\t100\n", &[1, 2]).is_err());
+    }
+
+    #[test]
     fn a_gap_over_an_empty_slot_takes_the_least_cis_junction() {
         let profile = || Profile { gene: "x".to_string(), columns: vec![[0.0; 20]], edited: None };
         let slot = || SlotTemplate { profile: profile(), min_self_score: 0.0, lead: 0, trail: 0 };
@@ -164,7 +224,12 @@ mod tests {
             slots: vec![slot(), slot(), slot()],
             whole_gene_profile: profile(),
             junction_cis: vec![Some(1.0), Some(0.25)],
+            intron_range: vec![Some((250, 1200)), None],
         };
+        assert_eq!(template.intron_bound(1), Some((250, 1200)));
+        assert_eq!(template.intron_bound(2), None);
+        assert_eq!(template.intron_bound(0), None);
+        assert_eq!(template.intron_bound(3), None);
         assert_eq!(template.cis_share(1, 2), Some(1.0));
         assert_eq!(template.cis_share(2, 3), Some(0.25));
         assert_eq!(template.cis_share(1, 3), Some(0.25));

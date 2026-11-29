@@ -354,7 +354,16 @@ from the exon's in-frame full codons only),
 usage below), `exon2.pssm`, ..., and `whole_gene.pssm`; optionally
 `junctions.tsv` (`exon<TAB>n_cis<TAB>n_trans`, a header line allowed: in
 how many references the junction from exon N to N+1 is cis and in how
-many trans; read by `--trans-junction-penalty`).
+many trans; read by `--trans-junction-penalty`); and (0.3.5) optionally
+`introns.tsv` (`exon<TAB>min_bp<TAB>max_bp`, a header line allowed): the
+intron from exon N to N+1 is cis and within that range. An assignment
+joining the two otherwise is not evaluated, and an exon looked for next to
+its neighbour is looked for only that far away instead of 5 kb. It is for
+exons too short for their profile to tell them from chance: poa writes it
+for plastid petB, petD and rpl16, whose 2-3 codon first exon matched as
+well at any ATG-plus-codon within 5 kb (placed 1.4-4.8 kb from exon 2,
+where the introns are 0.5-1.2 kb, on 53 RefSeq plastomes; with the bound,
+right in 121 of 137).
 
 ## Usage
 

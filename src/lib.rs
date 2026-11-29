@@ -681,7 +681,7 @@ pub fn finish_gene(
             alternatives.push(add_candidate(&mut candidates, &mut scores, &mut denovo_candidate_indices, new, si, score, k));
         }
         if let Some(current) = &refined {
-            for (contig, strand, start, end) in nearby_windows(fasta_idx, circular, &current.exons, si + 1, 3 * template.slots[si].profile.len() as i64) {
+            for (contig, strand, start, end) in nearby_windows(fasta_idx, circular, template, &current.exons, si + 1, 3 * template.slots[si].profile.len() as i64) {
                 let Ok(o) = scan_gene(fasta_idx, &contig, start, end, strand, &template.slots[si].profile, &slot_params(&denovo_params, si, k)) else {
                     continue;
                 };
@@ -784,7 +784,7 @@ pub fn finish_gene(
             for si in (0..k).filter(|&si| on_apart(si + 1)) {
                 let slot = si + 1;
                 let profile = &template.slots[si].profile;
-                for (contig, strand, start, end) in nearby_windows(fasta_idx, circular, &current.exons, slot, 3 * profile.len() as i64) {
+                for (contig, strand, start, end) in nearby_windows(fasta_idx, circular, template, &current.exons, slot, 3 * profile.len() as i64) {
                     let Ok(o) = scan_gene(fasta_idx, &contig, start, end, strand, profile, &slot_params(&denovo_params, si, k)) else {
                         continue;
                     };
@@ -867,7 +867,7 @@ pub fn finish_gene(
                             let si = slot - 1;
                             let profile = &template.slots[si].profile;
                             let mut found: Option<(f64, String, char, i64, i64)> = None;
-                            for (contig, strand, start, end) in nearby_windows(fasta_idx, circular, &placed, slot, 3 * profile.len() as i64) {
+                            for (contig, strand, start, end) in nearby_windows(fasta_idx, circular, template, &placed, slot, 3 * profile.len() as i64) {
                                 let Ok(o) = scan_gene(fasta_idx, &contig, start, end, strand, profile, &slot_params(&denovo_params, si, k)) else {
                                     continue;
                                 };
@@ -978,13 +978,17 @@ pub fn finish_gene(
 /// their strand, not reaching past the other neighbour when both lie on
 /// one strand of one contig. (contig, strand, start, end); windows shorter
 /// than `min_len` are left out.
-fn nearby_windows(fasta_idx: &FastaIndex, circular: &Circular, exons: &[ExonResult], slot: usize, min_len: i64) -> Vec<(String, char, i64, i64)> {
+fn nearby_windows(fasta_idx: &FastaIndex, circular: &Circular, template: &GeneTemplate, exons: &[ExonResult], slot: usize, min_len: i64) -> Vec<(String, char, i64, i64)> {
     let prev = exons.iter().find(|e| e.slot + 1 == slot);
     let next = exons.iter().find(|e| e.slot == slot + 1);
+    // as far as the template bounds the intron (`introns.tsv`) and the exon
+    // itself, else NEARBY_WINDOW
+    let reach = |junction: usize| template.intron_bound(junction).map_or(NEARBY_WINDOW, |(_, hi)| (hi + min_len + 6).min(NEARBY_WINDOW));
     let mut windows: Vec<(String, char, i64, i64)> = Vec::new();
     if let Some(p) = prev {
         let (ps, pe) = (p.start as i64, p.end as i64);
-        let (mut s, mut e) = if p.strand == '-' { (ps - NEARBY_WINDOW, ps) } else { (pe, pe + NEARBY_WINDOW) };
+        let w = reach(slot - 1);
+        let (mut s, mut e) = if p.strand == '-' { (ps - w, ps) } else { (pe, pe + w) };
         if let Some(n) = next.filter(|n| n.contig == p.contig && n.strand == p.strand) {
             if p.strand == '-' && (n.end as i64) <= ps {
                 s = s.max(n.end as i64);
@@ -996,7 +1000,8 @@ fn nearby_windows(fasta_idx: &FastaIndex, circular: &Circular, exons: &[ExonResu
     }
     if let Some(n) = next {
         let (ns, ne) = (n.start as i64, n.end as i64);
-        let (mut s, mut e) = if n.strand == '-' { (ne, ne + NEARBY_WINDOW) } else { (ns - NEARBY_WINDOW, ns) };
+        let w = reach(slot);
+        let (mut s, mut e) = if n.strand == '-' { (ne, ne + w) } else { (ns - w, ns) };
         if let Some(p) = prev.filter(|p| p.contig == n.contig && p.strand == n.strand) {
             if n.strand == '-' && (p.start as i64) >= ne {
                 e = e.min(p.start as i64);
@@ -1081,6 +1086,16 @@ impl Evaluated {
 /// for one candidate assignment - the thing `reconstruct_gene`'s beam
 /// search evaluates once per assignment it's choosing between.
 #[allow(clippy::too_many_arguments)]
+/// The bp between two exons in order on one contig and strand (round the
+/// origin of a circular contig, where the second starts before the first).
+fn intron_length(circular: &Circular, a: &Placed, b: &Placed) -> i64 {
+    let length = if a.strand == '-' { a.core_start - b.core_end } else { b.core_start - a.core_end };
+    match circular_len(circular, &a.contig) {
+        Some(len) if length < 0 => length + len,
+        _ => length,
+    }
+}
+
 fn evaluate_assignment(
     fasta_idx: &FastaIndex,
     candidates: &[Candidate],
@@ -1151,6 +1166,26 @@ fn evaluate_assignment(
         kept[i] = !clash;
     }
     let placed: Vec<Placed> = placed.into_iter().zip(kept).filter(|(_, keep)| *keep).map(|(p, _)| p).collect();
+
+    // An intron the template bounds (`introns.tsv`) is cis and within the
+    // bound: two neighbouring exons joined otherwise are not this gene - the
+    // 2-codon first exon of plastid petB matched as well 4 kb from exon 2 as
+    // at the real one 0.8 kb away, and petD's 3-codon one as well on the
+    // other strand 60 kb off.
+    for w in placed.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if b.slot != a.slot + 1 {
+            continue;
+        }
+        let Some((lo, hi)) = template.intron_bound(a.slot) else { continue };
+        if a.contig != b.contig || a.strand != b.strand {
+            anyhow::bail!("{}: exons {} and {} not cis, where the template bounds their intron", template.gene, a.slot, b.slot);
+        }
+        let length = intron_length(circular, a, b);
+        if length < lo || length > hi {
+            anyhow::bail!("{}: intron of {length} bp after exon {}, outside {lo}-{hi}", template.gene, a.slot);
+        }
+    }
 
     // Junction refinement. Slot profiles cover whole codons only, so each
     // core is short of its true exon by the split-codon bases (template
@@ -1593,6 +1628,7 @@ mod tests {
             slots: vec![SlotTemplate { profile: mkv_profile("test_exon1"), min_self_score: -100.0, lead: 0, trail: 0 }],
             whole_gene_profile: mkv_profile("test_whole"),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let fragments = vec![RawFragment { contig: "ctg1".to_string(), start: 3, end: 12, strand: '+' }];
         let params = ScanParams::default();
@@ -1644,6 +1680,7 @@ mod tests {
                 &[&[(b'M', 10.0)], &[(b'K', 10.0)], &[(b'V', 10.0)], &[(b'F', 10.0)]],
             ),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 3, end: 6, strand: '+' },
@@ -1691,6 +1728,7 @@ mod tests {
                 &[&[(b'M', 10.0)], &[(b'K', 10.0)], &[(b'V', 10.0)], &[(b'F', 10.0)]],
             ),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 3, end: 9, strand: '+' },
@@ -1728,6 +1766,7 @@ mod tests {
             ],
             whole_gene_profile: custom_profile("whole", &[&[(b'M', 10.0)], &[(b'K', 10.0)], &[(b'V', 10.0)], &[(b'F', 10.0)]]),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 3, end: 15, strand: '+' },
@@ -1757,6 +1796,7 @@ mod tests {
             slots: vec![SlotTemplate { profile: custom_profile("e1", &columns), min_self_score: -100.0, lead: 0, trail: 0 }],
             whole_gene_profile: custom_profile("whole", &columns),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         }
     }
 
@@ -1833,6 +1873,7 @@ mod tests {
             ],
             whole_gene_profile: profile("whole", b"MKVFWW"),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 3, end: 15, strand: '+' },
@@ -1897,6 +1938,7 @@ mod tests {
             ],
             whole_gene_profile: protein_profile("whole", &[p1.clone(), p2.clone()].concat()),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 480, end: 480 + e1.len() as i64, strand: '+' },
@@ -1956,6 +1998,7 @@ mod tests {
             ],
             whole_gene_profile: protein_profile("whole", &[p1.clone(), p2.clone()].concat()),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 480, end: 480 + e1.len() as i64, strand: '+' },
@@ -2017,6 +2060,7 @@ mod tests {
             ],
             whole_gene_profile: protein_profile("whole", &[p1.clone(), p2.clone(), p3.clone()].concat()),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let b3 = 8000 + (e1.len() + e2.len() + 2 * intron.len()) as i64;
         let fragments = vec![
@@ -2051,6 +2095,7 @@ mod tests {
             slots: vec![SlotTemplate { profile: protein_profile("e2", &p2), min_self_score: 100.0, lead: 0, trail: 0 }],
             whole_gene_profile: protein_profile("whole", &p2),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 0, end: 86, strand: '+' },
@@ -2111,6 +2156,7 @@ mod tests {
             ],
             whole_gene_profile: protein_profile("whole", &[p1.clone(), p2.clone()].concat()),
             junction_cis,
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 100, end: 100 + e1.len() as i64, strand: '+' },
@@ -2159,6 +2205,7 @@ mod tests {
             ],
             whole_gene_profile: protein_profile("whole", &[p1.clone(), b"WW".to_vec()].concat()),
             junction_cis: vec![Some(1.0)],
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 100, end: 100 + e1.len() as i64, strand: '+' },
@@ -2206,6 +2253,7 @@ mod tests {
             ],
             whole_gene_profile: protein_profile("whole", &[p1.clone(), p2.clone()].concat()),
             junction_cis: vec![Some(1.0)],
+            intron_range: Vec::new(),
         };
         let b2_at = 800 + b1.len() as i64 + 60;
         let fragments = vec![
@@ -2246,6 +2294,7 @@ mod tests {
             ],
             whole_gene_profile: protein_profile("whole", &[p1.clone(), b"WW".to_vec()].concat()),
             junction_cis,
+            intron_range: Vec::new(),
         };
         let fragments = vec![RawFragment { contig: "ctg1".to_string(), start: 100, end: 100 + e1.len() as i64, strand: '+' }];
 
@@ -2291,6 +2340,7 @@ mod tests {
             ],
             whole_gene_profile: whole,
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 0, end: 9, strand: '+' },   // M
@@ -2333,6 +2383,7 @@ mod tests {
             ],
             whole_gene_profile: custom_profile("whole", &cols(45)),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 3, end: 48, strand: '+' },
@@ -2377,6 +2428,7 @@ mod tests {
             ],
             whole_gene_profile: custom_profile("whole", &cols(45)),
             junction_cis: Vec::new(),
+            intron_range: Vec::new(),
         };
         let fragments = vec![
             RawFragment { contig: "ctg1".to_string(), start: 3, end: 48, strand: '+' },
